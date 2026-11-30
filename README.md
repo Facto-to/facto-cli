@@ -32,7 +32,7 @@ Your DeFi Position (Aave V3 / Morpho)
 3. If the payment wallet is short, the CLI can auto-fund it from the selected pipeline
 4. The CLI retries the paid request after the payment challenge is satisfied
 
-Browser setup surfaces are deployment-aware: `facto login`, `facto pipeline create`, and other browser handoff links are sourced from the active Facto backend, so a frontend domain change does not require a separate CLI URL patch. If backend CLI metadata is temporarily unavailable, the CLI falls back to the agentic user frontend at `https://facto-pay-agentic.vercel.app`.
+The active Facto backend supplies browser pairing and pipeline setup links. Browser pairing uses the Dashboard in the selected environment.
 
 ## Install
 
@@ -53,7 +53,7 @@ The binary is named `facto`. The bundled installer writes to `~/.facto/bin/facto
 ## Shared Setup
 
 ```bash
-# 1. Authenticate (opens browser for Privy OAuth)
+# 1. Authenticate (signs in through the Facto Dashboard)
 facto login
 
 # 2. Start pipeline setup in the browser
@@ -131,7 +131,7 @@ Use `--yes` for copy-paste, agent-driven, and automation-friendly runs. It skips
 
 | Command | Description |
 |---------|-------------|
-| `facto login` | Authenticate via browser (Privy OAuth) or dev token |
+| `facto login` | Pair a terminal through Facto sign-in or use a dev token |
 | `facto pipeline create` | Open the browser to start pipeline setup; agentic surfaces show the Base x402 / Monad x402 / Monad MPP chooser |
 | `facto pipeline create --x402` | Jump straight to the Base x402 onboarding flow |
 | `facto pipeline create --monad-x402` | Jump straight to the Monad x402 onboarding flow |
@@ -166,8 +166,12 @@ Use `--yes` for copy-paste, agent-driven, and automation-friendly runs. It skips
 Facto CLI supports these authentication modes today:
 
 ```bash
-# Browser-based (default) — opens Privy OAuth flow
+# Pair through Facto sign-in. Choose Test when testing the Dashboard.
+facto config --env test
 facto login
+
+# Print the pairing URL and code without launching a system browser
+facto login --no-browser
 
 # First-time operator path — create a payment pipeline in the browser
 facto pipeline create
@@ -178,9 +182,9 @@ facto login --dev-token "dev:<user_id>"
 
 `--api-key` / `--signing-key` are reserved for future server and CI support, but CLI user commands currently require browser login or `--dev-token`.
 
-Credentials are stored in `~/.facto/credentials.json`.
+Google, Email and Wallet sign-in take place on the Dashboard. After you confirm the code, your terminal stores its own scoped credential in `~/.facto/credentials.json`. Run `facto login` to replace an old provider login.
 
-The active Facto backend now provides the login and pipeline-create browser URLs. The CLI only keeps a legacy fallback for older backend deployments.
+Compare the code in the terminal with the Dashboard before authorizing. Noninteractive login prints the URL for manual opening. An environment must support first-party CLI pairing to issue a link. Use `facto login --cancel-pairing` to cancel interrupted requests.
 
 ## Agent Integration
 
@@ -230,6 +234,8 @@ Configure per-chain deposit addresses for cross-chain fund transfers:
 facto config --deposit-address arbitrum 0xYourAddress...
 facto config --show
 ```
+
+`facto fund` credits the payment wallet authorized for the account. A different destination in `--to` is rejected. For an uncertain payment result, run `facto pay-status <idempotency-key>`. Reuse the original key if a retry is required.
 
 ## Building from Source
 

@@ -8,7 +8,7 @@ DeFi positions and pays Base x402, Monad x402, or Monad MPP services automatical
 1. Install:
    curl -fsSL https://monad-api.facto.to/install | bash
 
-2. Login (opens browser):
+2. Login (compare the terminal and Dashboard pairing codes):
    facto login
 
 3. Start pipeline setup in the browser:
@@ -57,7 +57,7 @@ This is still the x402 discovery surface; Monad MPP services are paid by direct 
 3. facto -t balance / facto -t pipelines → inspect capacity when needed
 4. If the target URL is unknown: facto -t services "<keyword>" → find the right API
 5. facto -t pay GET|POST "<url>" --yes → CLI auto-resolves Base x402 vs Monad x402 vs Monad MPP
-6. If the payment wallet is short, `facto pay` may auto-fund from a compatible pipeline
+6. If the payment wallet is short, `facto pay` may auto-fund the authorized payment wallet from a compatible pipeline
 7. Retry only if the CLI reports a real payment failure
 
 ## Check Balance (if needed)
@@ -69,7 +69,7 @@ facto -t pipelines
 
 | Command | Description |
 |---------|-------------|
-| facto login | Browser-based Privy authentication |
+| facto login | Authorize a terminal through Facto sign-in. Use `facto login --no-browser` for automation |
 | facto pipeline create | Open browser pipeline setup; agentic surfaces show the Base x402 / Monad x402 / Monad MPP chooser |
 | facto pipeline create --monad-x402 | Jump straight to Monad x402 onboarding |
 | facto whoami | Show account info |
@@ -79,6 +79,7 @@ facto -t pipelines
 | facto pipelines -t | Check DeFi pipeline balance |
 | facto fund --amount N | Withdraw N USDC from DeFi to wallet |
 | facto history -t | Show payment history |
+| facto pay-status <idempotency-key> | Check the result before retrying a payment |
 | facto logout | Clear local credentials |
 
 ## Rules
@@ -89,7 +90,7 @@ facto -t pipelines
 - `facto login` only authenticates; first-time users still need `facto pipeline create`
 - After setup, agents should start from a concrete task and only use `facto services` when discovery is actually needed
 - After setup, operators usually stop at `facto balance` / `facto pipelines` and hand control to the agent
-- facto fund auto-selects the pipeline — no --chain or --pipeline needed for single pipeline
+- facto fund needs a matching signed funding permit. A supplied --to must match the authorized payment wallet. Reuse the original --idempotency-key when retrying.
 - The selected default pipeline stays unchanged even if `facto pay` temporarily uses another compatible execution pipeline
 - If fund fails with "insufficient balance", report the pipeline balance to the user
 - All amounts in human-readable USDC (e.g., "10", "0.50")

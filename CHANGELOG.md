@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3-rc.1] - 2026-11-30
+
+- Pair a terminal with the Facto Dashboard using a comparison code. The terminal exchanges its own secret for a scoped grant.
+- Select Test with `facto config --env test`. An environment without the pairing endpoint returns an error before any browser opens.
+- Use `facto login --no-browser` to display the URL manually. Noninteractive login also keeps the system browser closed.
+- Use the first-party grant for account, pipeline, available balance, preferences, activity, funding, and payment commands. Existing provider credentials require a fresh `facto login`.
+- `facto fund` targets the account's authorized payment wallet. Older scripts that supplied a different `--to` address will receive an error. Payment and funding retries reuse the same idempotency key.
+- Cancel interrupted pairing with `facto login --cancel-pairing`. Signing out revokes the active CLI grant.
+
 ## [0.6.2] - 2026-04-17
 
 ### Added

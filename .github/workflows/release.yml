@@ -87,3 +87,4 @@ jobs:
             binaries/facto-*
             binaries/SHA256SUMS
           append_body: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

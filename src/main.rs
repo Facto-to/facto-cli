@@ -1,8 +1,11 @@
 mod api;
 mod config;
+mod consumer_pairing;
 mod interactive;
 mod pay;
+mod payment_receipt;
 mod pipeline_init;
+mod prefund;
 
 use anyhow::{bail, Context as _, Result};
 use clap::{Parser, Subcommand};
@@ -62,8 +65,14 @@ enum PipelineAction {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Authenticate the operator via browser (Privy OAuth) or dev token.
+    /// Authenticate the operator with a browser or a dev token.
     Login {
+        /// Cancel an interrupted browser login and revoke any credential it issued.
+        #[arg(long, conflicts_with_all = ["api_key","signing_key","dev_token"])]
+        cancel_pairing: bool,
+        /// Print the authorization URL without opening a browser.
+        #[arg(long, conflicts_with = "cancel_pairing")]
+        no_browser: bool,
         /// Reserved for future CI/server support. Not supported for CLI user commands yet.
         #[arg(long)]
         api_key: Option<String>,
@@ -85,15 +94,13 @@ enum Commands {
         action: Option<PipelineAction>,
     },
 
-    /// Withdraw USDC from a DeFi position and send to a recipient.
+    /// Transfer USDC from an authorized pipeline to your payment wallet.
     Fund {
         /// Amount of USDC to withdraw (e.g. "10" or "0.50").
         #[arg(short, long)]
         amount: String,
 
-        /// Recipient address. Must be in the pipeline's allowlist.
-        /// Defaults to your own EOA (self-funding).
-        /// If missing from the allowlist, CLI will offer to add it before execution.
+        /// Optional payment wallet address. It must match the authorized payer.
         #[arg(short = 'r', long)]
         to: Option<String>,
 
@@ -101,6 +108,10 @@ enum Commands {
         /// Run `facto pipelines` to see available IDs.
         #[arg(short, long)]
         pipeline: Option<String>,
+
+        /// Reuse this key after an interrupted funding request.
+        #[arg(long)]
+        idempotency_key: Option<String>,
 
         /// Preview the transaction without executing it.
         #[arg(long)]
@@ -128,6 +139,9 @@ enum Commands {
         /// Max payment amount in USDC (human-readable, e.g. "0.50").
         #[arg(long)]
         max_amount: Option<String>,
+        /// Reuse this key when retrying the same payment after a network interruption.
+        #[arg(long)]
+        idempotency_key: Option<String>,
         /// Preview payment without executing.
         #[arg(long)]
         dry_run: bool,
@@ -138,6 +152,9 @@ enum Commands {
         #[arg(short, long)]
         yes: bool,
     },
+
+    /// Look up an existing payment by its retry key.
+    PayStatus { idempotency_key: String },
 
     /// Inspect server wallet USDC available for x402 payments.
     Balance {
@@ -162,8 +179,8 @@ enum Commands {
 
     /// Configure environment, deposit addresses, and settings.
     Config {
-        /// Switch environment: dev or prod.
-        #[arg(long, value_parser = ["dev", "prod"])]
+        /// Switch environment: test, dev or prod.
+        #[arg(long, value_parser = ["test", "dev", "prod"])]
         env: Option<String>,
 
         /// Set deposit address for cross-chain: --deposit-address <chain> <address>
@@ -199,7 +216,7 @@ async fn main() -> Result<()> {
     {
         if let Some(latest) = check_update_throttled().await {
             let current = env!("CARGO_PKG_VERSION");
-            if latest != current {
+            if release_is_newer(&latest, current) {
                 eprintln!(
                     "\x1b[36m⬆ facto v{latest} available (current: v{current}). Run `facto upgrade` to update.\x1b[0m"
                 );
@@ -209,10 +226,16 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Login {
+            cancel_pairing: true,
+            ..
+        } => consumer_pairing::Pending::cancel_saved().await,
+        Commands::Login {
+            cancel_pairing: false,
+            no_browser,
             api_key,
             signing_key,
             dev_token,
-        } => cmd_login(cli.terse, api_key, signing_key, dev_token).await,
+        } => cmd_login(cli.terse, no_browser, api_key, signing_key, dev_token).await,
         Commands::Whoami => cmd_whoami(cli.terse).await,
         Commands::Pipelines { action } => match action {
             None => cmd_pipelines(cli.terse).await,
@@ -244,12 +267,14 @@ async fn main() -> Result<()> {
             amount,
             to,
             pipeline,
+            idempotency_key,
             dry_run,
         } => {
             cmd_fund(
                 &amount,
                 to.as_deref(),
                 pipeline.as_deref(),
+                idempotency_key.as_deref(),
                 dry_run,
                 cli.terse,
             )
@@ -263,6 +288,7 @@ async fn main() -> Result<()> {
             headers,
             data,
             max_amount,
+            idempotency_key,
             dry_run,
             chain,
             yes,
@@ -274,12 +300,19 @@ async fn main() -> Result<()> {
                 &headers,
                 data.as_deref(),
                 max_amount.as_deref(),
+                idempotency_key.as_deref(),
                 dry_run,
                 chain,
                 cli.terse,
                 yes,
             )
             .await
+        }
+        Commands::PayStatus { idempotency_key } => {
+            let (api, creds) = api::FactoApi::authenticated()?;
+            let receipt = payment_receipt::lookup(&api, &creds.token, &idempotency_key).await?;
+            println!("{}", serde_json::to_string(&receipt)?);
+            Ok(())
         }
         Commands::Balance { chain } => cmd_balance(chain, cli.terse).await,
         Commands::Services {
@@ -288,18 +321,7 @@ async fn main() -> Result<()> {
             interactive,
         } => {
             if interactive {
-                let (api, creds) = api::FactoApi::authenticated()?;
-                ensure_user_bearer_auth(&creds)?;
-                let init =
-                    pipeline_init::ensure_default_pipeline(&api, &creds.token, cli.terse).await?;
-                interactive::interactive_service_flow(
-                    query.as_deref(),
-                    category.as_deref(),
-                    &api,
-                    &creds.token,
-                    Some(&init.pipeline_id),
-                )
-                .await
+                interactive::interactive_service_flow(query.as_deref(), category.as_deref()).await
             } else {
                 cmd_services(query.as_deref(), category.as_deref(), cli.terse).await
             }
@@ -310,7 +332,7 @@ async fn main() -> Result<()> {
             show,
         } => cmd_config(env, deposit_address, show, cli.terse),
         Commands::Upgrade { yes } => cmd_upgrade(yes, cli.terse).await,
-        Commands::Logout => cmd_logout(),
+        Commands::Logout => cmd_logout().await,
     }
 }
 
@@ -322,6 +344,7 @@ async fn main() -> Result<()> {
 struct SessionCreateResponse {
     session_id: String,
     auth_url: String,
+    user_code: String,
     #[serde(default)]
     frontend_url: Option<String>,
     #[serde(default)]
@@ -331,6 +354,7 @@ struct SessionCreateResponse {
 #[derive(Debug, Deserialize)]
 struct SessionPollResponse {
     status: String,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
     token: Option<String>,
     user_id: Option<String>,
     email: Option<String>,
@@ -429,6 +453,7 @@ fn session_cli_meta(session: &SessionCreateResponse) -> Option<pipeline_init::Cl
 
 async fn cmd_login(
     terse: bool,
+    no_browser: bool,
     api_key: Option<String>,
     signing_key: Option<String>,
     dev_token: Option<String>,
@@ -452,6 +477,7 @@ async fn cmd_login(
             api_key: None,
             signing_key: None,
             auth_mode: Some("dev".to_string()),
+            api_authority: None,
             deposit_addresses: preserved_deposit_addresses,
         })?;
 
@@ -482,58 +508,116 @@ async fn cmd_login(
         );
     }
 
-    // --- Mode 3: browser-based Privy login (default) ---
+    // The browser only receives the pairing ID. The originating terminal keeps the secret.
+    use sha2::{Digest, Sha256};
     use tokio::time::{sleep, Duration};
-
-    let facto = api::FactoApi::new();
-
-    // 1. Create a CLI session → get session_id + auth_url
+    let facto = api::FactoApi::for_pairing()?;
+    let mut secret = [0; 32];
+    getrandom::getrandom(&mut secret)
+        .map_err(|_| anyhow::anyhow!("Could not create pairing secret"))?;
     let session: SessionCreateResponse = facto
-        .post("/v1/cli/session", &serde_json::json!({}))
+        .start_pairing(&serde_json::json!({
+            "exchange_digest": hex::encode(Sha256::digest(secret))
+        }))
         .await?;
-
+    let address = reqwest::Url::parse(&session.auth_url)?;
+    if address.scheme() != "https"
+        || !facto.allows_pairing_host(address.host_str())
+        || !address.username().is_empty()
+        || address.password().is_some()
+        || address.port().is_some()
+        || address.path() != "/cli-auth"
+        || address.fragment().is_some()
+        || address.query() != Some(format!("session={}", session.session_id).as_str())
+        || !session
+            .session_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        || session.session_id.len() != 36
+        || session.user_code.len() != 9
+        || !session.user_code.bytes().enumerate().all(|(i, b)| {
+            if i == 4 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'A'..=b'F').contains(&b)
+            }
+        })
+    {
+        bail!("Invalid browser authorization response");
+    }
+    let pending = consumer_pairing::Pending::record(&session.session_id, secret)?;
     if let Some(meta) = session_cli_meta(&session) {
         let _ = pipeline_init::cache_cli_meta(&meta);
     }
-
-    // 2. Open the browser
-    if !terse {
-        println!("Opening browser for authentication...");
-        println!("→ {}", session.auth_url);
+    eprintln!(
+        "Compare this code with the one in your browser: {}",
+        session.user_code
+    );
+    eprintln!("Open {}", session.auth_url);
+    if !no_browser && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        open::that(&session.auth_url).ok();
     }
-    open::that(&session.auth_url).ok(); // best-effort; don't abort if it fails
-
-    // 3. Poll until authenticated
-    let poll_path = format!("/v1/cli/session/{}", session.session_id);
-
-    if !terse {
-        print!("Waiting for login... ");
-        std::io::stdout().flush().ok();
-    }
-
+    let path = format!("/api/cli/pairings/{}", session.session_id);
+    let proof = serde_json::json!({"exchange_secret":hex::encode(secret)});
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     loop {
-        sleep(Duration::from_secs(2)).await;
-
-        let poll: SessionPollResponse = facto.get(&poll_path, None).await?;
-
+        let result = tokio::select! {
+            result=async {
+                sleep(Duration::from_secs(2)).await;
+                facto.post::<SessionPollResponse>(&format!("{path}/exchange"), &proof).await
+            } => result,
+            _=tokio::signal::ctrl_c() => Err(anyhow::anyhow!("Pairing interrupted")),
+            _=tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Pairing expired")),
+        };
+        let poll = match result {
+            Ok(poll) if poll.status != "exchanged" => poll,
+            outcome => {
+                let cause = outcome
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("Token delivery could not be confirmed"));
+                cancel_pairing(&facto, &path, &proof).await?;
+                pending.clear()?;
+                return Err(cause);
+            }
+        };
         match poll.status.as_str() {
             "authenticated" => {
-                let token = poll.token.unwrap_or_default();
-                let user_id = poll.user_id.unwrap_or_default();
+                let token = poll
+                    .token
+                    .filter(|v| v.starts_with("facto_cli_v1_"))
+                    .context("Missing CLI token")?;
+                let user_id = poll
+                    .user_id
+                    .filter(|v| !v.is_empty())
+                    .context("Missing account")?;
+                let expiry = poll
+                    .expires_at
+                    .filter(|t| *t > chrono::Utc::now())
+                    .context("Missing or expired CLI authorization")?;
                 let email = poll.email.clone();
 
                 // Save credentials
-                config::save_credentials(&config::Credentials {
+                let saved = config::save_credentials(&config::Credentials {
                     token: token.clone(),
                     user_id: user_id.clone(),
                     email: email.clone(),
-                    expires_at: chrono::Utc::now() + chrono::Duration::hours(24),
+                    expires_at: expiry,
                     api_key: None,
                     signing_key: None,
-                    auth_mode: Some("privy".to_string()),
-                    deposit_addresses: preserved_deposit_addresses.clone(),
-                })?;
+                    auth_mode: Some("facto-cli".to_string()),
+                    api_authority: Some(config::api_url()),
+                    deposit_addresses: config::read_credentials_file()
+                        .ok()
+                        .filter(|c| c.user_id == user_id)
+                        .and_then(|c| c.deposit_addresses),
+                });
+                if let Err(error) = saved {
+                    cancel_pairing(&facto, &path, &proof).await?;
+                    pending.clear()?;
+                    return Err(error);
+                }
 
+                pending.clear()?;
                 if terse {
                     let readiness = detect_post_login_readiness(&facto, &token).await.ok();
                     println!(
@@ -562,11 +646,29 @@ async fn cmd_login(
                     std::io::stdout().flush().ok();
                 }
             }
+            "cancelled" | "denied" => {
+                pending.clear()?;
+                bail!("Pairing {}", poll.status);
+            }
             other => {
-                bail!("Unexpected session status: {other}");
+                bail!("Unexpected session status: {other}. Run facto login --cancel-pairing");
             }
         }
     }
+}
+
+async fn cancel_pairing(api: &api::FactoApi, path: &str, proof: &serde_json::Value) -> Result<()> {
+    for _ in 0..3 {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            api.post::<serde_json::Value>(&format!("{path}/cancel"), proof),
+        )
+        .await;
+        if matches!(result, Ok(Ok(ref value)) if value["status"] == "cancelled") {
+            return Ok(());
+        }
+    }
+    bail!("Could not confirm cancellation. Retry with facto login --cancel-pairing.");
 }
 
 fn ensure_user_bearer_auth(creds: &config::Credentials) -> Result<()> {
@@ -590,7 +692,7 @@ async fn detect_post_login_readiness(
     token: &str,
 ) -> Result<PostLoginReadiness> {
     let cli_meta = pipeline_init::resolve_cli_meta(Some(api)).await;
-    let routes: Vec<LoginRouteStatus> = api.get("/v1/routes/me", Some(token)).await?;
+    let routes: Vec<LoginRouteStatus> = api.get("/api/routes/me", Some(token)).await?;
     let active_routes: Vec<LoginRouteStatus> = routes
         .into_iter()
         .filter(|route| route.status.eq_ignore_ascii_case("active"))
@@ -680,6 +782,7 @@ fn extract_settlement_tx_hash(value: &serde_json::Value) -> Option<String> {
 fn charge_settlement_tx_hash(charge: &serde_json::Value) -> Option<String> {
     charge
         .get("transaction_hash")
+        .or_else(|| charge.get("tx_hash"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| {
@@ -704,12 +807,12 @@ async fn cmd_whoami(terse: bool) -> Result<()> {
     ensure_user_bearer_auth(&creds)?;
 
     let me: serde_json::Value = api
-        .get("/v1/auth/me", Some(&creds.token))
+        .get("/api/cli/account", Some(&creds.token))
         .await
         .context("Failed to fetch authenticated account")?;
 
     let routes: Vec<serde_json::Value> = api
-        .get("/v1/routes/me", Some(&creds.token))
+        .get("/api/routes/me", Some(&creds.token))
         .await
         .context("Failed to fetch routes")?;
 
@@ -796,7 +899,7 @@ fn resolve_chain_id_from_routes(
 
 async fn preferred_pipeline_id(api: &api::FactoApi, token: &str) -> Option<String> {
     if let Ok(prefs) = api
-        .get::<serde_json::Value>("/v1/user/preferences", Some(token))
+        .get::<serde_json::Value>("/api/cli/preferences", Some(token))
         .await
     {
         if let Some(default_pipeline_id) = prefs["default_pipeline_id"]
@@ -824,7 +927,7 @@ async fn resolve_chain_id(explicit: Option<u64>, api: &api::FactoApi, token: &st
     }
 
     let routes: Vec<serde_json::Value> = api
-        .get("/v1/routes/me", Some(token))
+        .get("/api/routes/me", Some(token))
         .await
         .context("Failed to fetch routes for chain auto-detection")?;
     let preferred_pipeline_id = preferred_pipeline_id(api, token).await;
@@ -838,7 +941,7 @@ async fn cmd_balance(chain: Option<u64>, terse: bool) -> Result<()> {
 
     let resp: serde_json::Value = api
         .get(
-            &format!("/v1/x402/balance?chain_id={chain_id}"),
+            &format!("/api/x402/balance?chain_id={chain_id}"),
             Some(&creds.token),
         )
         .await
@@ -862,7 +965,7 @@ async fn cmd_pipelines(terse: bool) -> Result<()> {
     ensure_user_bearer_auth(&creds)?;
 
     let routes: Vec<serde_json::Value> = api
-        .get("/v1/routes/me", Some(&creds.token))
+        .get("/api/routes/me", Some(&creds.token))
         .await
         .context("Failed to fetch routes")?;
 
@@ -876,11 +979,6 @@ async fn cmd_pipelines(terse: bool) -> Result<()> {
                 .unwrap_or(false)
         })
         .collect();
-
-    let me: serde_json::Value = api
-        .get("/v1/auth/me", Some(&creds.token))
-        .await
-        .context("Failed to fetch authenticated user")?;
 
     if active_routes.is_empty() {
         if terse {
@@ -899,26 +997,12 @@ async fn cmd_pipelines(terse: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Fetch real-time balance for each route via pre-check API
-    // Endpoint: GET /v1/charges/pre-check/{yield_token}/{eoa_address}/{spender}?chain_id={chain_id}
-    // The spender is the user's server wallet address (from /v1/auth/me or route eoa_address)
-    let server_wallet = me["wallet_address"]
-        .as_str()
-        .filter(|a| !a.is_empty() && *a != "0x0000000000000000000000000000000000000000")
-        .unwrap_or("");
-
     let mut enriched: Vec<serde_json::Value> = Vec::new();
     for r in &active_routes {
         let route_id = r.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let chain_id = r.get("chain_id").and_then(|v| v.as_u64()).unwrap_or(0);
         let protocol = r.get("protocol_id").and_then(|v| v.as_str()).unwrap_or("");
         let asset_symbol = r.get("asset_symbol").and_then(|v| v.as_str()).unwrap_or("");
-        let asset_dec = r
-            .get("asset_decimals")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(6);
-        let yield_token = r.get("yield_token").and_then(|v| v.as_str()).unwrap_or("");
-        let eoa = r.get("eoa_address").and_then(|v| v.as_str()).unwrap_or("");
         let per_tx = r
             .get("spending_limit")
             .and_then(|v| v.as_str())
@@ -929,31 +1013,10 @@ async fn cmd_pipelines(terse: bool) -> Result<()> {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
 
-        // Query real-time balance from chain
-        let spender = if server_wallet.is_empty() {
-            eoa
-        } else {
-            server_wallet
-        };
-        let pre_check_path = format!(
-            "/v1/charges/pre-check/{}/{}/{}?chain_id={}",
-            yield_token, eoa, spender, chain_id
-        );
-        let balance_human = match api
-            .get::<serde_json::Value>(&pre_check_path, Some(&creds.token))
-            .await
-        {
-            Ok(pc) => {
-                let raw = pc.get("balance").and_then(|v| v.as_str()).unwrap_or("0");
-                let atomic: u128 = raw.parse().unwrap_or(0);
-                // Morpho returns 18-dec values regardless of asset_decimals;
-                // use 18 for morpho, asset_decimals for others.
-                let effective_dec = if protocol == "morpho" { 18 } else { asset_dec };
-                let divisor = 10u128.pow(effective_dec as u32);
-                format!("{:.2}", atomic as f64 / divisor as f64)
-            }
-            Err(_) => "? (pre-check failed)".to_string(),
-        };
+        let balance_human = r
+            .get("balance")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unavailable");
 
         enriched.push(serde_json::json!({
             "route_id": route_id,
@@ -1100,7 +1163,7 @@ async fn cmd_pipeline_show(route_id: &str, terse: bool) -> Result<()> {
     ensure_user_bearer_auth(&creds)?;
 
     let route: serde_json::Value = api
-        .get(&format!("/v1/routes/{route_id}"), Some(&creds.token))
+        .get(&format!("/api/routes/{route_id}"), Some(&creds.token))
         .await
         .context("Failed to fetch pipeline details")?;
 
@@ -1149,7 +1212,7 @@ async fn cmd_pipeline_default(id: Option<&str>, terse: bool) -> Result<()> {
             // Set default
             let body = serde_json::json!({ "default_pipeline_id": pipeline_id });
             let resp: serde_json::Value = api
-                .put_authenticated("/v1/user/preferences", &body, &creds.token)
+                .put_authenticated("/api/cli/preferences", &body, &creds.token)
                 .await
                 .context("Failed to set default pipeline")?;
 
@@ -1168,7 +1231,7 @@ async fn cmd_pipeline_default(id: Option<&str>, terse: bool) -> Result<()> {
         None => {
             // Show current default
             let prefs: serde_json::Value = api
-                .get("/v1/user/preferences", Some(&creds.token))
+                .get("/api/cli/preferences", Some(&creds.token))
                 .await
                 .context("Failed to fetch preferences")?;
 
@@ -1190,472 +1253,116 @@ async fn cmd_fund(
     amount: &str,
     recipient: Option<&str>,
     pipeline_id: Option<&str>,
+    retry_key: Option<&str>,
     dry_run: bool,
     terse: bool,
 ) -> Result<()> {
-    let (api, creds) = api::FactoApi::authenticated()?;
-    ensure_user_bearer_auth(&creds)?;
-
-    // Parse and validate amount
-    let parsed: f64 = amount
-        .parse()
-        .with_context(|| format!("Invalid amount: {amount:?}"))?;
-    if parsed <= 0.0 {
+    let atomic = parse_usdc_atomic(amount)?;
+    if atomic == 0 {
         bail!("Amount must be greater than 0");
     }
-
-    // Convert to 6-decimal atomic units (USDC)
-    let atomic: u64 = (parsed * 1_000_000.0) as u64;
-    let atomic_str = atomic.to_string();
-
-    // Fetch routes
-    let routes: Vec<serde_json::Value> = api
-        .get("/v1/routes/me", Some(&creds.token))
-        .await
-        .context("Failed to fetch routes")?;
-
-    // Select pipeline: by --pipeline flag, or first supported active route
-    let route: &serde_json::Value = if let Some(pid) = pipeline_id {
-        // User specified a pipeline ID
-        routes
+    let (api, creds) = api::FactoApi::authenticated()?;
+    ensure_user_bearer_auth(&creds)?;
+    let routes: Vec<serde_json::Value> = api.get("/api/routes/me", Some(&creds.token)).await?;
+    let candidates: Vec<_> = routes
+        .iter()
+        .filter(|r| is_active_route(r) && r["chain_id"].as_u64().is_some_and(is_fund_supported))
+        .collect();
+    let route = if let Some(id) = pipeline_id {
+        candidates
             .iter()
-            .find(|r| r["id"].as_str().unwrap_or("") == pid)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Pipeline '{pid}' not found. Run `facto pipelines` to see available IDs."
-                )
-            })?
+            .find(|r| r["id"].as_str() == Some(id))
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Active supported pipeline not found"))?
+    } else if candidates.len() == 1 {
+        candidates[0]
     } else {
-        // Auto-select: find first active route on a supported chain
-        let supported_routes: Vec<&serde_json::Value> = routes
-            .iter()
-            .filter(|r| {
-                let chain_id = r["chain_id"].as_u64().unwrap_or(0);
-                let status = r["status"].as_str().unwrap_or("");
-                is_fund_supported(chain_id) && status.eq_ignore_ascii_case("active")
-            })
-            .collect();
-
-        match supported_routes.len() {
-            0 => {
-                let supported: Vec<String> = SUPPORTED_FUND_CHAINS
-                    .iter()
-                    .map(|id| chain_display_name(*id))
-                    .collect();
-                bail!(
-                    "No active pipeline on a supported chain. Currently supported: {}.\nRun `facto pipeline create`, inspect `facto pipelines`, or create one at {}",
-                    supported.join(", "),
-                    pipeline_init::resolve_cli_meta(Some(&api))
-                        .await
-                        .pipeline_create_url
-                );
-            }
-            1 => supported_routes[0],
-            _ => {
-                // Multiple supported pipelines — list them and ask user to choose
-                if !terse {
-                    println!("Multiple pipelines available. Use --pipeline <ID> to choose:\n");
-                    for r in &supported_routes {
-                        let rid = r["id"].as_str().unwrap_or("?");
-                        let cid = r["chain_id"].as_u64().unwrap_or(0);
-                        let proto = r["protocol_id"].as_str().unwrap_or("?");
-                        let sym = r["asset_symbol"].as_str().unwrap_or("?");
-                        println!("  facto fund --amount {} --pipeline {}", amount, rid);
-                        println!("    → {} {} on {}\n", sym, proto, chain_display_name(cid));
-                    }
-                }
-                bail!(
-                    "Multiple pipelines available — specify --pipeline <ID>. Run `facto pipelines` to list them."
-                );
-            }
-        }
+        bail!("Select an active pipeline with --pipeline <ID>");
     };
-
-    let route_id = route["id"].as_str().unwrap_or("");
-    let chain_id = route["chain_id"].as_u64().unwrap_or(0);
-    let protocol_id = route["protocol_id"].as_str().unwrap_or("compound-v2");
-    let yield_token = route["yield_token"].as_str().unwrap_or("");
-    let eoa_address = route["eoa_address"].as_str().unwrap_or("");
-
-    if !is_fund_supported(chain_id) {
-        bail!(
-            "Funding via CLI is not supported on {} yet. Supported chains: {}.",
-            chain_display_name(chain_id),
-            SUPPORTED_FUND_CHAINS
-                .iter()
-                .map(|id| chain_display_name(*id))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-
-    // Format display amount
-    let display_amount = format!("{:.2}", parsed);
-
-    // Resolve recipient:
-    // 1. --to flag (explicit)
-    // 2. Configured deposit address for this chain (from `facto config`)
-    // 3. Default: own EOA (self-funding)
-    let chain_name_lower = chain_display_name(chain_id).to_lowercase();
-    let deposit_addr = creds
-        .deposit_address_for(&chain_name_lower)
-        .map(|s| s.to_string());
-
-    let resolved_recipient = if let Some(r) = recipient {
-        r
-    } else if let Some(ref da) = deposit_addr {
-        if !terse {
-            println!(
-                "Using configured deposit address for {}: {}",
-                chain_display_name(chain_id),
-                da
-            );
-        }
-        da.as_str()
-    } else {
-        eoa_address
-    };
-
-    // Validate recipient address format
-    if !resolved_recipient.starts_with("0x") || resolved_recipient.len() != 42 {
-        bail!(
-            "Invalid recipient address: {}\nMust be a 42-character 0x-prefixed Ethereum address (e.g. 0x1234...5678)",
-            resolved_recipient
-        );
-    }
-
-    let allowlist: Vec<serde_json::Value> = api
-        .get("/v1/recipients", Some(&creds.token))
-        .await
-        .context("Failed to fetch recipient allowlist")?;
-
-    let in_allowlist = allowlist.iter().any(|r| {
-        r["address"]
+    let route_id = route["id"].as_str().context("Pipeline ID missing")?;
+    let chain = route["chain_id"]
+        .as_u64()
+        .context("Pipeline chain missing")?;
+    if let Some(expected) = recipient {
+        let balance: serde_json::Value = api
+            .get(
+                &format!("/api/x402/balance?chain_id={chain}"),
+                Some(&creds.token),
+            )
+            .await?;
+        let payer = balance["wallet_address"]
             .as_str()
-            .map(|a| a.eq_ignore_ascii_case(resolved_recipient))
-            .unwrap_or(false)
-    });
-
-    if dry_run {
-        if terse {
-            let allowlist_action = if in_allowlist { "none" } else { "would_add" };
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "dry_run": true,
-                    "amount": display_amount,
-                    "route_id": route_id,
-                    "chain_id": chain_id,
-                    "recipient": resolved_recipient,
-                    "allowlist_action": allowlist_action,
-                }))?
-            );
-        } else {
-            let dest_label = if resolved_recipient == eoa_address {
-                format!("{resolved_recipient} (self)")
-            } else {
-                resolved_recipient.to_string()
-            };
-            println!("Dry run — would fund ${display_amount} USDC");
-            println!("  Route:       {route_id}");
-            println!("  Chain ID:    {chain_id}");
-            println!("  Protocol:    {protocol_id}");
-            println!("  Recipient:   {dest_label}");
-            if !in_allowlist {
-                println!("  Allowlist:   would add recipient before execution");
-            }
+            .or_else(|| balance["address"].as_str())
+            .context("Payment wallet address unavailable")?;
+        if !expected.eq_ignore_ascii_case(payer) {
+            bail!("The recipient must be your authorized payment wallet");
         }
+    }
+    if dry_run {
+        println!(
+            "{}",
+            serde_json::to_string(
+                &serde_json::json!({"dry_run":true,"route_id":route_id,"chain_id":chain,"amount_raw":atomic.to_string()})
+            )?
+        );
         return Ok(());
     }
-
-    // Check if recipient is in user's allowlist; if not, offer to add.
-    // Engine validates against user-level recipients (/v1/recipients), not route-level.
-    if !in_allowlist {
-        let label = if resolved_recipient == eoa_address {
-            "Funding Source"
-        } else {
-            "CLI Added"
-        };
-        let add_body = serde_json::json!({ "address": resolved_recipient, "label": label });
-
-        if terse {
-            let _: serde_json::Value = api
-                .post_authenticated("/v1/recipients", &add_body, &creds.token)
-                .await
-                .context("Failed to add recipient to allowlist")?;
-        } else {
-            println!(
-                "⚠️  Address {} is not in your allowlist.",
-                resolved_recipient
-            );
-            print!("   Add it and continue? [Y/n] ");
-            std::io::Write::flush(&mut std::io::stdout())?;
-            let mut input = String::new();
-            std::io::stdin().read_line(&mut input)?;
-            let answer = input.trim().to_lowercase();
-            if answer == "n" || answer == "no" {
-                println!("Cancelled.");
-                return Ok(());
-            }
-            let _: serde_json::Value = api
-                .post_authenticated("/v1/recipients", &add_body, &creds.token)
-                .await
-                .context("Failed to add recipient to allowlist")?;
-            println!("   ✅ Added to allowlist.");
+    let key = match retry_key {
+        Some(key) => {
+            payment_receipt::validate_key(key)?;
+            key.to_owned()
         }
-    }
-
-    let chain_name = chain_display_name(chain_id);
-
-    // ── Pre-check: verify DeFi position has sufficient balance ──────────
-    let me: serde_json::Value = api
-        .get("/v1/auth/me", Some(&creds.token))
-        .await
-        .context("Failed to fetch authenticated user")?;
-    let user_wallet = me["wallet_address"]
-        .as_str()
-        .filter(|a| !a.is_empty() && *a != "0x0000000000000000000000000000000000000000")
-        .unwrap_or(eoa_address)
-        .to_string();
-
-    let spender = if user_wallet.is_empty() {
-        eoa_address
-    } else {
-        &user_wallet
-    };
-    let asset_dec = route
-        .get("asset_decimals")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(6);
-    let pre_check_path = format!(
-        "/v1/charges/pre-check/{}/{}/{}?chain_id={}&amount={}",
-        yield_token, eoa_address, spender, chain_id, atomic_str
-    );
-    let pipeline_balance_display = match api
-        .get::<serde_json::Value>(&pre_check_path, Some(&creds.token))
-        .await
-    {
-        Ok(pc) => {
-            let redeemable = pc
-                .get("redeemable")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let balance_raw = pc.get("balance").and_then(|v| v.as_str()).unwrap_or("0");
-            let balance_atomic: u128 = balance_raw.parse().unwrap_or(0);
-            // Morpho returns 18-dec values regardless of asset_decimals
-            let effective_dec = if protocol_id == "morpho" {
-                18
-            } else {
-                asset_dec
-            };
-            let divisor = 10u128.pow(effective_dec as u32);
-            let balance_human = format!("{:.2}", balance_atomic as f64 / divisor as f64);
-
-            // Client-side balance check: compare in human-readable units
-            // (backend may have precision mismatch for Morpho 18-dec vs 6-dec amounts)
-            let balance_f64: f64 = balance_human.parse().unwrap_or(0.0);
-            let redeemable = redeemable && balance_f64 >= parsed;
-
-            if !redeemable {
-                let reasons = pc
-                    .get("reasons")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|r| r.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    })
-                    .unwrap_or_default();
-
-                if terse {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "error": "insufficient_balance",
-                            "pipeline_balance": balance_human,
-                            "requested": display_amount,
-                            "reasons": reasons,
-                        }))?
-                    );
-                } else {
-                    println!(
-                        "❌ Insufficient balance in DeFi position.\n   Available: ${balance_human}  Requested: ${display_amount}\n   {reasons}"
-                    );
-                }
-                bail!(
-                    "Insufficient balance: available ${balance_human}, requested ${display_amount}"
-                );
-            }
-
-            balance_human
-        }
-        Err(e) => {
-            // Pre-check failed — warn but don't block (may be a new protocol without pre-check)
-            if !terse {
-                println!("⚠️  Could not verify pipeline balance: {e}");
-                println!("   Proceeding anyway — on-chain execution will validate.");
-            }
-            "?".to_string()
+        None => {
+            let mut bytes = [0; 32];
+            getrandom::getrandom(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("Could not generate funding key"))?;
+            hex::encode(bytes)
         }
     };
-
-    if !terse {
+    eprintln!("Funding retry key: {key}");
+    prefund::confirm_funding(&api, &creds.token, route_id, atomic, &key, true).await?;
+    if terse {
         println!(
-            "Funding ${display_amount} USDC from {protocol_id} on {chain_name} (available: ${pipeline_balance_display}) → wallet..."
+            "{}",
+            serde_json::json!({"status":"confirmed","route_id":route_id,"chain_id":chain,"amount_raw":atomic.to_string()})
+        );
+    } else {
+        println!(
+            "Funding confirmed for pipeline {route_id} on {}.",
+            chain_display_name(chain)
         );
     }
-
-    // Generate a unique invoice ID for this funding operation
-    let timestamp = chrono::Utc::now().format("%y%m%d-%H%M%S");
-    let rand_suffix: u32 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let invoice_id = format!("CLI-FUND-{}-{:06X}", timestamp, rand_suffix & 0xFFFFFF);
-
-    let spend_mode = fund_spend_mode(route);
-    let body = serde_json::json!({
-        "user_address":        user_wallet,
-        "protocol_id":         protocol_id,
-        "receipt_token":       yield_token,
-        "underlying_amount":   atomic_str,
-        "recipient_address":   resolved_recipient,
-        "source_eoa_address":  eoa_address,
-        "chain_id":            chain_id,
-        "spend_mode":          spend_mode,
-        "invoice_id":          invoice_id,
-    });
-
-    let resp: serde_json::Value = api
-        .post_authenticated("/v1/charges/execute-7702", &body, &creds.token)
-        .await
-        .context("Failed to execute charge")?;
-
-    let tx_hash = resp["transaction_hash"].as_str().unwrap_or("—");
-    let charge_id = resp["charge_id"].as_str().unwrap_or("—");
-    let status = resp["status"].as_str().unwrap_or("—");
-
-    let explorer_base = match chain_id {
-        42161 => "https://arbiscan.io",
-        421614 => "https://sepolia.arbiscan.io",
-        143 => "https://monad.socialscan.io",
-        8453 => "https://basescan.org",
-        _ => "https://etherscan.io",
-    };
-    let explorer_url = format!("{explorer_base}/tx/{tx_hash}");
-    let cli_meta = pipeline_init::resolve_cli_meta(Some(&api)).await;
-    let facto_url = pipeline_init::charge_url(&cli_meta.frontend_url, charge_id);
-
-    // Confirm balance arrived on-chain (poll up to ~30s)
-    let confirmed_balance = if resolved_recipient == user_wallet {
-        // Recipient is the user's own wallet — verify balance reflects the deposit
-        if !terse {
-            print!("  Confirming on-chain");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-        }
-        let balance_path = format!("/v1/x402/balance?chain_id={}", chain_id);
-        let mut confirmed: Option<String> = None;
-        for attempt in 0..10 {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            }
-            if !terse && attempt > 0 {
-                print!(".");
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-            }
-            if let Ok(bal) = api
-                .get::<serde_json::Value>(&balance_path, Some(&creds.token))
-                .await
-            {
-                let raw = bal["usdc_balance"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if raw >= atomic {
-                    confirmed = Some(
-                        bal["usdc_balance_display"]
-                            .as_str()
-                            .unwrap_or("?")
-                            .to_string(),
-                    );
-                    break;
-                }
-            }
-        }
-        if !terse {
-            println!();
-        }
-        confirmed
-    } else {
-        None
-    };
-
-    if terse {
-        let mut json = serde_json::json!({
-            "status":       status,
-            "amount":       display_amount,
-            "pipeline_balance": pipeline_balance_display,
-            "tx_hash":      tx_hash,
-            "explorer_url": explorer_url,
-            "facto_url":    facto_url,
-            "charge_id":    charge_id,
-        });
-        if let Some(ref bal) = confirmed_balance {
-            json["confirmed_balance"] = serde_json::Value::String(bal.clone());
-        } else if resolved_recipient == user_wallet {
-            json["balance_confirmed"] = serde_json::Value::Bool(false);
-        }
-        println!("{}", serde_json::to_string(&json)?);
-    } else {
-        println!("✅ Funded");
-        println!("  Amount:     ${display_amount} USDC");
-        println!("  TX hash:    {tx_hash}");
-        println!("  Explorer:   {explorer_url}");
-        println!("  Facto:      {facto_url}");
-        if let Some(bal) = confirmed_balance {
-            println!("  Balance:    {bal} (confirmed)");
-        }
-    }
-
     Ok(())
+}
+
+fn parse_usdc_atomic(raw: &str) -> Result<u64> {
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 6
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("Enter a positive USDC amount with at most six decimal places");
+    }
+    let dollars: u64 = whole.parse().context("Amount is too large")?;
+    let fractional = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>()? * 10u64.pow((6 - fraction.len()) as u32)
+    };
+    let atomic = dollars
+        .checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(fractional))
+        .context("Amount is too large")?;
+    Ok(atomic)
 }
 
 async fn cmd_history(terse: bool) -> Result<()> {
     let (api, creds) = api::FactoApi::authenticated()?;
     ensure_user_bearer_auth(&creds)?;
 
-    // Fetch user's wallet address from whoami/routes to get the correct address
-    let routes: Vec<serde_json::Value> = api
-        .get("/v1/routes/me", Some(&creds.token))
-        .await
-        .context("Failed to fetch routes")?;
-
-    // Resolve user's server wallet address (charges are indexed by user_address = server wallet)
-    let me: serde_json::Value = api
-        .get("/v1/auth/me", Some(&creds.token))
-        .await
-        .context("Failed to fetch authenticated user")?;
-    let user_wallet = me["wallet_address"]
-        .as_str()
-        .filter(|a| !a.is_empty() && *a != "0x0000000000000000000000000000000000000000")
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            // Fallback: try eoa_address from routes
-            routes
-                .first()
-                .and_then(|r| r.get("eoa_address"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
-
-    // Fetch charge history using /v1/charges/user/{address}
     let charges: serde_json::Value = api
-        .get(
-            &format!("/v1/charges/user/{}", user_wallet),
-            Some(&creds.token),
-        )
+        .get("/api/cli/history", Some(&creds.token))
         .await
         .context("Failed to fetch charge history")?;
 
@@ -1791,6 +1498,7 @@ async fn cmd_pay(
     headers: &[String],
     data: Option<&str>,
     max_amount: Option<&str>,
+    idempotency_key: Option<&str>,
     dry_run: bool,
     chain: Option<u64>,
     terse: bool,
@@ -1803,7 +1511,10 @@ async fn cmd_pay(
     let selected_pipeline_id = preferred_pipeline_id(&api, &creds.token).await;
     let parsed_data = parse_request_body(data)?;
     let header_map = parse_request_headers(headers);
-    let max_amount_atomic = parse_usdc_amount(max_amount);
+    let max_amount_atomic = max_amount
+        .map(parse_usdc_atomic)
+        .transpose()?
+        .map(|value| value.to_string());
 
     let resolve_request = pay::PayResolveRequest {
         url: url.to_string(),
@@ -1814,7 +1525,7 @@ async fn cmd_pay(
             pay::ProtocolMode::Auto => None,
             _ => Some(protocol_mode.as_str().to_string()),
         },
-        max_amount: max_amount.map(|value| value.to_string()),
+        max_amount: max_amount_atomic.clone(),
         chain_id: chain,
     };
 
@@ -1917,25 +1628,40 @@ async fn cmd_pay(
     let quoted_amount = resolve
         .quoted_amount
         .as_deref()
-        .or(max_amount)
-        .and_then(|value| value.parse::<u64>().ok())
+        .or(max_amount_atomic.as_deref())
+        .map(|value| value.parse::<u64>().context("Invalid payment quote amount"))
+        .transpose()?
         .unwrap_or(0);
     let chain_id = resolved_chain_id.unwrap_or(8453);
-    let supports_prefund = resolve.protocol == "x402"
-        || (resolve.protocol == "mpp" && resolve.can_auto_fund.unwrap_or(false));
-    let confirmed = if supports_prefund {
-        interactive::confirm_before_pay(
-            &api,
-            &creds.token,
+    let payment_key = match idempotency_key {
+        Some(key) => {
+            payment_receipt::validate_key(key)?;
+            key.to_owned()
+        }
+        None => {
+            let mut random = [0; 32];
+            getrandom::getrandom(&mut random)
+                .map_err(|_| anyhow::anyhow!("Could not generate payment key"))?;
+            hex::encode(random)
+        }
+    };
+    eprintln!("Payment retry key: {payment_key}");
+    let check_balance = matches!(resolve.protocol.as_str(), "x402" | "mpp");
+    let confirmed = if check_balance {
+        interactive::confirm_before_pay(interactive::PaymentConfirmation {
+            api: &api,
+            token: &creds.token,
             url,
-            quoted_amount,
-            Some(execution_pipeline_id.as_str()),
+            max_amount: quoted_amount,
+            default_pipeline_id: Some(execution_pipeline_id.as_str()),
             terse,
             chain_id,
-            &resolve.protocol,
-            yes || terse,
-            !yes && !terse,
-        )
+            protocol_label: &resolve.protocol,
+            payment_key: &payment_key,
+            auto_fund_routes: &resolve.auto_fund_routes,
+            auto_fund: yes || terse,
+            prompt_payment: !yes && !terse,
+        })
         .await?
     } else if yes || terse {
         true
@@ -1962,25 +1688,34 @@ async fn cmd_pay(
     let chain_id = resolved_chain_id.unwrap_or(8453);
     let max_amount_atomic = max_amount_atomic.or_else(|| resolve.quoted_amount.clone());
     let protocol_name = resolve.protocol.clone();
-    let body = build_payment_request_body(
+    let mut body = build_payment_request_body(PaymentRequestBody {
         url,
         method,
         header_map,
         parsed_data,
         chain_id,
-        max_amount_atomic.clone(),
-        protocol_name.clone(),
-        resolve.payment_method.clone(),
-        selected_pipeline_id.clone(),
-        Some(execution_pipeline_id.clone()),
-    );
+        max_amount_atomic: max_amount_atomic.clone(),
+        protocol_name: protocol_name.clone(),
+        payment_method: resolve.payment_method.clone(),
+        selected_pipeline_id: selected_pipeline_id.clone(),
+        execution_pipeline_id: Some(execution_pipeline_id.clone()),
+    });
 
-    let endpoint = pay::payment_endpoint(protocol_name.as_str()).unwrap_or("/v1/x402/pay");
-    let resp: serde_json::Value = api
+    body["idempotencyKey"] = serde_json::json!(payment_key);
+
+    let endpoint = pay::payment_endpoint(protocol_name.as_str()).unwrap_or("/api/x402/pay");
+    let mut resp: serde_json::Value = api
         .post_authenticated(endpoint, &body, &creds.token)
         .await
         .with_context(|| format!("{} request failed", endpoint.trim_start_matches('/')))
-        .context("payment request failed")?;
+        .with_context(|| {
+            format!("Check the existing operation with facto pay-status {payment_key}")
+        })?;
+    if resp["status"] == "pending" {
+        let receipt = payment_receipt::wait(&api, &creds.token, &payment_key).await?;
+        resp["status"] = receipt["status"].clone();
+        resp["settlement"] = receipt;
+    }
 
     print_payment_result(
         &resp,
@@ -1993,9 +1728,9 @@ async fn cmd_pay(
     Ok(())
 }
 
-fn build_payment_request_body(
-    url: &str,
-    method: &str,
+struct PaymentRequestBody<'a> {
+    url: &'a str,
+    method: &'a str,
     header_map: std::collections::HashMap<String, String>,
     parsed_data: Option<serde_json::Value>,
     chain_id: u64,
@@ -2004,7 +1739,21 @@ fn build_payment_request_body(
     payment_method: Option<String>,
     selected_pipeline_id: Option<String>,
     execution_pipeline_id: Option<String>,
-) -> serde_json::Value {
+}
+
+fn build_payment_request_body(context: PaymentRequestBody<'_>) -> serde_json::Value {
+    let PaymentRequestBody {
+        url,
+        method,
+        header_map,
+        parsed_data,
+        chain_id,
+        max_amount_atomic,
+        protocol_name,
+        payment_method,
+        selected_pipeline_id,
+        execution_pipeline_id,
+    } = context;
     serde_json::json!({
         "url": url,
         "method": method.to_uppercase(),
@@ -2033,11 +1782,6 @@ fn parse_request_body(data: Option<&str>) -> Result<Option<serde_json::Value>> {
     Ok(data.map(|value| {
         serde_json::from_str(value).unwrap_or(serde_json::Value::String(value.to_string()))
     }))
-}
-
-fn parse_usdc_amount(raw: Option<&str>) -> Option<String> {
-    raw.and_then(|value| value.parse::<f64>().ok())
-        .map(|value| format!("{}", (value * 1_000_000.0) as u64))
 }
 
 fn resolve_execution_pipeline(
@@ -2162,8 +1906,8 @@ fn print_payment_result(
     protocol: Option<&str>,
 ) -> Result<()> {
     let status = resp["status"].as_str().unwrap_or("unknown");
-    if status == "error" || status == "failed" {
-        let error = resp["error"].as_str().unwrap_or("Unknown error");
+    if !matches!(status, "free" | "paid") {
+        let error = resp["error"].as_str().unwrap_or(status);
         if terse {
             println!("{}", serde_json::to_string(resp)?);
         } else {
@@ -2408,6 +2152,31 @@ fn format_services_human(items: &[serde_json::Value], total: i64, query: Option<
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    #[test]
+    fn browser_login_can_be_started_without_opening_a_browser() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["facto", "login", "--no-browser"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            super::Commands::Login {
+                no_browser: true,
+                ..
+            }
+        ));
+        let normal = super::Cli::try_parse_from(["facto", "login"]).unwrap();
+        assert!(matches!(
+            normal.command,
+            super::Commands::Login {
+                no_browser: false,
+                ..
+            }
+        ));
+        assert!(
+            super::Cli::try_parse_from(["facto", "login", "--no-browser", "--cancel-pairing"])
+                .is_err()
+        );
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::ffi::OsString;
@@ -2495,7 +2264,7 @@ mod tests {
                         requests.lock().unwrap().push(path.clone());
 
                         let (status, body) = match path.as_str() {
-                            "/v1/routes/me" => (
+                            "/api/routes/me" => (
                                 "200 OK",
                                 serde_json::json!([
                                     {
@@ -2511,14 +2280,14 @@ mod tests {
                                 ])
                                 .to_string(),
                             ),
-                            "/v1/user/preferences" => (
+                            "/api/cli/preferences" => (
                                 "200 OK",
                                 serde_json::json!({
                                     "default_pipeline_id": "selected-pipeline"
                                 })
                                 .to_string(),
                             ),
-                            "/v1/x402/balance?chain_id=143" => (
+                            "/api/x402/balance?chain_id=143" => (
                                 "200 OK",
                                 serde_json::json!({
                                     "wallet_address": "0x0000000000000000000000000000000000000123",
@@ -2588,9 +2357,9 @@ mod tests {
                         requests.lock().unwrap().push(path.clone());
 
                         let (status, body) = match path.as_str() {
-                            "/v1/cli/meta" => ("200 OK", cli_meta_body.to_string()),
-                            "/v1/routes/me" => ("200 OK", routes_body.to_string()),
-                            "/v1/auth/me" => ("200 OK", me_body.to_string()),
+                            "/api/cli/meta" => ("200 OK", cli_meta_body.to_string()),
+                            "/api/routes/me" => ("200 OK", routes_body.to_string()),
+                            "/api/cli/account" => ("200 OK", me_body.to_string()),
                             "/v1/authorizations/me/8453" => ("200 OK", auths_body.to_string()),
                             _ => (
                                 "404 Not Found",
@@ -2726,18 +2495,18 @@ mod tests {
 
     #[test]
     fn test_build_payment_request_body_uses_camel_case_fields() {
-        let body = build_payment_request_body(
-            "https://example.com/pay",
-            "post",
-            HashMap::from([("x-test".to_string(), "1".to_string())]),
-            Some(serde_json::json!({"hello":"world"})),
-            143,
-            Some("1000000".to_string()),
-            "mpp".to_string(),
-            Some("monad".to_string()),
-            Some("route-base".to_string()),
-            Some("route-monad".to_string()),
-        );
+        let body = build_payment_request_body(PaymentRequestBody {
+            url: "https://example.com/pay",
+            method: "post",
+            header_map: HashMap::from([("x-test".to_string(), "1".to_string())]),
+            parsed_data: Some(serde_json::json!({"hello":"world"})),
+            chain_id: 143,
+            max_amount_atomic: Some("1000000".to_string()),
+            protocol_name: "mpp".to_string(),
+            payment_method: Some("monad".to_string()),
+            selected_pipeline_id: Some("route-base".to_string()),
+            execution_pipeline_id: Some("route-monad".to_string()),
+        });
 
         assert_eq!(body.get("chainId").and_then(|v| v.as_u64()), Some(143));
         assert_eq!(
@@ -2968,6 +2737,7 @@ mod tests {
         let session = SessionCreateResponse {
             session_id: "sess_123".to_string(),
             auth_url: "https://user.example/cli-auth?session=sess_123".to_string(),
+            user_code: "ABCD-EF12".to_string(),
             frontend_url: Some("https://user.example/".to_string()),
             pipeline_create_url: Some(
                 "https://user.example/custom/pipelines/create?source=cli&chain=base".to_string(),
@@ -2987,6 +2757,7 @@ mod tests {
         let session = SessionCreateResponse {
             session_id: "sess_123".to_string(),
             auth_url: "https://user.example/cli-auth?session=sess_123".to_string(),
+            user_code: "ABCD-EF12".to_string(),
             frontend_url: Some("https://user.example/".to_string()),
             pipeline_create_url: None,
         };
@@ -3031,7 +2802,7 @@ mod tests {
         );
         assert_eq!(
             requests.lock().unwrap().clone(),
-            vec!["/v1/cli/meta".to_string(), "/v1/routes/me".to_string()]
+            vec!["/api/cli/meta".to_string(), "/api/routes/me".to_string()]
         );
     }
 
@@ -3123,7 +2894,8 @@ mod tests {
             expires_at: "2099-12-31T00:00:00Z".parse().unwrap(),
             api_key: None,
             signing_key: None,
-            auth_mode: Some("privy".to_string()),
+            auth_mode: Some("facto-cli".to_string()),
+            api_authority: Some(api_url.clone()),
             deposit_addresses: None,
         })
         .unwrap();
@@ -3135,6 +2907,7 @@ mod tests {
             last_update_check: None,
             frontend_url: None,
             frontend_url_cached_at: None,
+            frontend_url_api_authority: None,
         })
         .unwrap();
 
@@ -3146,9 +2919,9 @@ mod tests {
         server.join().unwrap();
 
         let requests = requests.lock().unwrap().clone();
-        assert_eq!(requests[0], "/v1/routes/me");
-        assert_eq!(requests[1], "/v1/user/preferences");
-        assert_eq!(requests[2], "/v1/x402/balance?chain_id=143");
+        assert_eq!(requests[0], "/api/routes/me");
+        assert_eq!(requests[1], "/api/cli/preferences");
+        assert_eq!(requests[2], "/api/x402/balance?chain_id=143");
 
         let cfg = config::load_config();
         assert_eq!(
@@ -3167,26 +2940,11 @@ mod tests {
             api_key: Some("key".to_string()),
             signing_key: Some("secret".to_string()),
             auth_mode: Some("api_key".to_string()),
+            api_authority: None,
             deposit_addresses: None,
         };
         let err = ensure_user_bearer_auth(&creds).unwrap_err().to_string();
         assert!(err.contains("API key authentication is not supported"));
-    }
-
-    #[test]
-    fn test_fund_spend_mode_uses_route_spend_mode() {
-        let route = serde_json::json!({
-            "spend_mode": "borrow"
-        });
-
-        assert_eq!(fund_spend_mode(&route), "borrow");
-    }
-
-    #[test]
-    fn test_fund_spend_mode_defaults_to_withdraw() {
-        let route = serde_json::json!({});
-
-        assert_eq!(fund_spend_mode(&route), "withdraw");
     }
 }
 
@@ -3194,7 +2952,7 @@ async fn cmd_services(query: Option<&str>, category: Option<&str>, terse: bool) 
     let api_base = config::api_url();
     let client = reqwest::Client::new();
 
-    let mut url = format!("{api_base}/v1/x402/discovery?page_size=100");
+    let mut url = format!("{api_base}/api/x402/discovery?page_size=100");
     if let Some(q) = query {
         url.push_str(&format!("&q={}", urlencoding::encode(q)));
     }
@@ -3326,7 +3084,21 @@ fn cmd_config(
     Ok(())
 }
 
-fn cmd_logout() -> Result<()> {
+async fn cmd_logout() -> Result<()> {
+    if config::credentials_path()?.exists() {
+        let creds = config::read_credentials_file()?;
+        if creds.auth_mode.as_deref() == Some("facto-cli") && creds.expires_at > chrono::Utc::now()
+        {
+            let creds = config::load_credentials()?;
+            let _: serde_json::Value = api::FactoApi::for_pairing()?
+                .post_authenticated(
+                    "/api/cli/token/revoke",
+                    &serde_json::json!({}),
+                    &creds.token,
+                )
+                .await?;
+        }
+    }
     config::clear_credentials()?;
     println!("Logged out. Credentials cleared.");
     Ok(())
@@ -3345,10 +3117,6 @@ const SUPPORTED_FUND_CHAINS: &[u64] = &[
 
 fn is_fund_supported(chain_id: u64) -> bool {
     SUPPORTED_FUND_CHAINS.contains(&chain_id)
-}
-
-fn fund_spend_mode(route: &serde_json::Value) -> &str {
-    route["spend_mode"].as_str().unwrap_or("withdraw")
 }
 
 fn chain_display_name(chain_id: u64) -> String {
@@ -3375,6 +3143,26 @@ const GITHUB_DOWNLOAD_BASE: &str = "https://github.com/Facto-to/facto-cli/releas
 
 /// Check GitHub for the latest release version.
 /// Returns the version string (without leading "v") on success.
+fn release_is_newer(candidate: &str, current: &str) -> bool {
+    match (
+        semver::Version::parse(candidate),
+        semver::Version::parse(current),
+    ) {
+        (Ok(candidate), Ok(current)) => candidate > current,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod update_order_tests {
+    #[test]
+    fn prerelease_keeps_its_version_until_a_newer_release_exists() {
+        assert!(!super::release_is_newer("0.6.2", "0.6.3-rc.1"));
+        assert!(super::release_is_newer("0.6.3", "0.6.3-rc.1"));
+        assert!(!super::release_is_newer("invalid", "0.6.3"));
+    }
+}
+
 async fn check_latest_version() -> Option<String> {
     #[derive(Deserialize)]
     struct Release {
@@ -3415,7 +3203,7 @@ async fn check_update_throttled() -> Option<String> {
     let _ = config::save_config(&cfg);
 
     let current = env!("CARGO_PKG_VERSION");
-    if latest != current {
+    if release_is_newer(&latest, current) {
         Some(latest)
     } else {
         None
@@ -3484,7 +3272,7 @@ async fn cmd_upgrade(yes: bool, terse: bool) -> Result<()> {
         let latest = check_latest_version()
             .await
             .unwrap_or_else(|| current.to_string());
-        let up_to_date = latest == current;
+        let up_to_date = !release_is_newer(&latest, current);
         println!(
             "{}",
             serde_json::json!({
@@ -3509,7 +3297,7 @@ async fn cmd_upgrade(yes: bool, terse: bool) -> Result<()> {
         }
     };
 
-    if latest == current {
+    if !release_is_newer(&latest, current) {
         eprintln!("✅ Already up to date (v{current})");
         return Ok(());
     }
@@ -3537,4 +3325,15 @@ async fn cmd_upgrade(yes: bool, terse: bool) -> Result<()> {
     let _ = config::save_config(&cfg);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod amount_acceptance_tests {
+    #[test]
+    fn exact_atomic_usdc_input_rejects_rounding_and_invalid_values() {
+        assert_eq!(super::parse_usdc_atomic("2.000001").unwrap(), 2_000_001);
+        for amount in ["-1", "NaN", "1.0000001", "1e4", "18446744073709551615"] {
+            assert!(super::parse_usdc_atomic(amount).is_err(), "{amount}");
+        }
+    }
 }

@@ -19,15 +19,9 @@ use crate::config;
 /// 1. Search services via the discovery API.
 /// 2. Display a formatted table and prompt the user to select one.
 /// 3. Check balance; prompt to fund if insufficient.
-/// 4. Confirm and execute payment via `POST /v1/x402/pay`.
+/// 4. Confirm and execute payment via `POST /api/x402/pay`.
 /// 5. Print the response body to stdout.
-pub async fn interactive_service_flow(
-    query: Option<&str>,
-    category: Option<&str>,
-    api: &FactoApi,
-    token: &str,
-    default_pipeline_id: Option<&str>,
-) -> Result<()> {
+pub async fn interactive_service_flow(query: Option<&str>, category: Option<&str>) -> Result<()> {
     // Step 1: search services.
     let items = search_services(query, category).await?;
     if items.is_empty() {
@@ -61,104 +55,62 @@ pub async fn interactive_service_flow(
         })
         .unwrap_or(0);
 
-    let price_display = format_usdc_display(max_amount_atomic);
-
-    if max_amount_atomic == 0 {
-        eprintln!("  ⚠ Listed price is $0 — the service may still charge at call time.");
-        eprintln!("    Use --max-amount to cap spending.\n");
-    }
-
-    // Step 3: check balance on service's chain.
-    let balance_resp: Value = api
-        .get(
-            &format!("/v1/x402/balance?chain_id={chain_id}"),
-            Some(token),
+    let cap = (max_amount_atomic > 0).then(|| {
+        format!(
+            "{}.{:06}",
+            max_amount_atomic / 1_000_000,
+            max_amount_atomic % 1_000_000
         )
-        .await
-        .context("Failed to fetch balance")?;
-
-    let balance_atomic = parse_balance_atomic(&balance_resp);
-
-    if balance_atomic >= max_amount_atomic {
-        // Balance sufficient — confirm.
-        let service_name = service_display_name(service);
-        eprintln!();
-        eprintln!("  Service : {service_name}");
-        eprintln!("  Price   : {price_display}");
-        eprintln!("  Balance : {}", format_usdc_display(balance_atomic));
-        eprintln!();
-        if !prompt_yn("Proceed with payment? [Y/n]")? {
-            bail!("Payment cancelled.");
-        }
-    } else {
-        // Balance insufficient — offer to fund.
-        let deficit = max_amount_atomic.saturating_sub(balance_atomic);
-        eprintln!();
-        eprintln!("  Insufficient balance.");
-        eprintln!("  Required : {price_display}");
-        eprintln!("  Balance  : {}", format_usdc_display(balance_atomic));
-        eprintln!("  Deficit  : {}", format_usdc_display(deficit));
-        eprintln!();
-        if !prompt_yn("Fund from Pipeline? [Y/n]")? {
-            bail!("Payment cancelled — insufficient balance.");
-        }
-        fund_from_pipeline(
-            api,
-            token,
-            default_pipeline_id,
-            max_amount_atomic,
-            true,
-            "x402",
-        )
-        .await?;
-    }
-
-    // Step 4: execute payment.
-    eprintln!("Executing payment…");
-    let pay_body = serde_json::json!({
-        "url": url,
-        "method": method,
-        "chain_id": chain_id,
-        "max_amount": max_amount_atomic.to_string(),
     });
-
-    // We want the raw response body, so bypass the typed parse path.
-    let pay_url = format!("{}/v1/x402/pay", config::api_url());
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(&pay_url)
-        .bearer_auth(token)
-        .json(&pay_body)
-        .send()
-        .await
-        .context("POST /v1/x402/pay failed")?;
-
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("Payment failed ({}): {}", status, body);
-    }
-
-    // Step 5: print response to stdout.
-    println!("{body}");
-    Ok(())
+    crate::cmd_pay(
+        &method,
+        &url,
+        "auto",
+        &[],
+        None,
+        cap.as_deref(),
+        None,
+        false,
+        Some(chain_id),
+        false,
+        false,
+    )
+    .await
 }
 
 /// Pre-payment confirmation for `facto pay`.
 ///
 /// Returns `true` if the caller should proceed with payment, `false` if cancelled.
-pub async fn confirm_before_pay(
-    api: &FactoApi,
-    token: &str,
-    url: &str,
-    max_amount: u64,
-    default_pipeline_id: Option<&str>,
-    terse: bool,
-    chain_id: u64,
-    protocol_label: &str,
-    auto_fund: bool,
-    prompt_payment: bool,
-) -> Result<bool> {
+pub(super) struct PaymentConfirmation<'a> {
+    pub(super) api: &'a FactoApi,
+    pub(super) token: &'a str,
+    pub(super) url: &'a str,
+    pub(super) max_amount: u64,
+    pub(super) default_pipeline_id: Option<&'a str>,
+    pub(super) terse: bool,
+    pub(super) chain_id: u64,
+    pub(super) protocol_label: &'a str,
+    pub(super) payment_key: &'a str,
+    pub(super) auto_fund_routes: &'a [crate::pay::AutoFundRoute],
+    pub(super) auto_fund: bool,
+    pub(super) prompt_payment: bool,
+}
+
+pub(super) async fn confirm_before_pay(context: PaymentConfirmation<'_>) -> Result<bool> {
+    let PaymentConfirmation {
+        api,
+        token,
+        url,
+        max_amount,
+        default_pipeline_id,
+        terse,
+        chain_id,
+        protocol_label,
+        payment_key,
+        auto_fund_routes,
+        auto_fund,
+        prompt_payment,
+    } = context;
     // Check balance on the target chain.
     let balance_path = payment_balance_path(protocol_label, chain_id);
     let balance_resp: Value = api
@@ -166,7 +118,7 @@ pub async fn confirm_before_pay(
         .await
         .context("Failed to fetch balance")?;
 
-    let balance_atomic = parse_balance_atomic(&balance_resp);
+    let balance_atomic = parse_balance_atomic(&balance_resp)?;
 
     if !terse {
         eprintln!();
@@ -189,30 +141,26 @@ pub async fn confirm_before_pay(
             eprintln!("  Deficit : {}", format_usdc_display(deficit));
             eprintln!();
         }
-        if auto_fund {
-            fund_from_pipeline(
-                api,
-                token,
-                default_pipeline_id,
-                max_amount,
-                false,
-                protocol_label,
-            )
-            .await?;
-        } else {
-            if prompt_yn(&format!("Fund via {protocol_label}? [Y/n]"))? {
-                fund_from_pipeline(
-                    api,
-                    token,
-                    default_pipeline_id,
-                    max_amount,
-                    true,
-                    protocol_label,
-                )
-                .await?;
-            } else {
-                return Ok(false);
-            }
+        let route = default_pipeline_id.context("No funding route selected")?;
+        if !crate::pay::funding_covers(auto_fund_routes, route, chain_id, deficit) {
+            bail!("Insufficient payment wallet balance. The selected pipeline has no funding permit covering the deficit on chain {chain_id}.");
+        }
+        if !auto_fund
+            && !prompt_yn(&format!(
+                "Use a signed {protocol_label} funding permit? Its full authorized amount will be transferred. [Y/n]"
+            ))?
+        {
+            return Ok(false);
+        }
+        let route = default_pipeline_id.context("No funding route selected")?;
+        let funded =
+            crate::prefund::confirm_funding(api, token, route, deficit, payment_key, false).await?;
+        if !terse {
+            eprintln!("  Funded  : {}", format_usdc_display(funded));
+        }
+        let balance: Value = api.get(&balance_path, Some(token)).await?;
+        if parse_balance_atomic(&balance)? < max_amount {
+            bail!("Funding was confirmed but the payment balance has not reached the required amount. Retry with the same payment key.");
         }
     }
 
@@ -254,7 +202,7 @@ async fn search_services(query: Option<&str>, category: Option<&str>) -> Result<
     if let Some(c) = category {
         qs.push_str(&format!("&category={}", urlencoding::encode(c)));
     }
-    let url = format!("{base}/v1/x402/discovery?{qs}");
+    let url = format!("{base}/api/x402/discovery?{qs}");
 
     let client = reqwest::Client::new();
     let resp = client
@@ -376,351 +324,8 @@ async fn check_balance(api: &FactoApi, token: &str, chain_id: u64) -> Result<Str
         .get(&payment_balance_path("x402", chain_id), Some(token))
         .await
         .context("Failed to fetch balance")?;
-    let atomic = parse_balance_atomic(&resp);
+    let atomic = parse_balance_atomic(&resp)?;
     Ok(format_usdc_display(atomic))
-}
-
-/// Funds the server wallet from a pipeline. Handles failures by offering alternatives.
-async fn fund_from_pipeline(
-    api: &FactoApi,
-    token: &str,
-    preferred_pipeline_id: Option<&str>,
-    min_amount_atomic: u64,
-    prompt_for_amount: bool,
-    protocol_label: &str,
-) -> Result<()> {
-    // Resolve which pipeline to use.
-    let pipeline_id = select_funding_pipeline(api, token, preferred_pipeline_id).await?;
-
-    let amount_human: f64 = if prompt_for_amount {
-        // Suggest $5.00 or the minimum required amount, whichever is larger.
-        let suggested_atomic = min_amount_atomic.max(5_000_000); // $5.00 in 6-dec
-        let suggested_human = atomic_to_human(suggested_atomic);
-
-        eprint!("Amount to fund (Enter = ${suggested_human}): ");
-        std::io::stderr().flush().ok();
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("Failed to read user input")?;
-        let input = line.trim();
-
-        if input.is_empty() {
-            suggested_human
-        } else {
-            input
-                .parse::<f64>()
-                .context("Invalid amount — expected a number like 5 or 0.50")?
-        }
-    } else {
-        atomic_to_human(min_amount_atomic)
-    };
-
-    if amount_human <= 0.0 {
-        bail!("Amount must be positive.");
-    }
-
-    // Try to execute the fund — if it fails, offer recovery options.
-    match try_fund(api, token, &pipeline_id, amount_human, protocol_label).await {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let cli_meta = crate::pipeline_init::resolve_cli_meta(Some(api)).await;
-            let msg = e.to_string();
-            eprintln!();
-            eprintln!("  ❌ Funding failed: {msg}");
-            eprintln!();
-            eprintln!("  Options:");
-            eprintln!("    [1] Try a different pipeline");
-            eprintln!(
-                "    [2] Complete authorization at {}/pipelines",
-                cli_meta.frontend_url
-            );
-            eprintln!("    [3] Exit");
-            eprintln!();
-
-            loop {
-                eprint!("  Choose (1–3): ");
-                std::io::stderr().flush().ok();
-                let mut choice = String::new();
-                let bytes = std::io::stdin().read_line(&mut choice).unwrap_or(0);
-                if bytes == 0 {
-                    bail!("Funding cancelled (no input).");
-                }
-                match choice.trim() {
-                    "1" => {
-                        // List all pipelines and let user pick a different one.
-                        let alt_id = select_funding_pipeline(api, token, None).await?;
-                        return try_fund(api, token, &alt_id, amount_human, protocol_label).await;
-                    }
-                    "2" => {
-                        let url = crate::pipeline_init::pipeline_detail_url(
-                            &cli_meta.frontend_url,
-                            &pipeline_id,
-                        );
-                        eprintln!("  Opening: {url}");
-                        let _ = open::that(&url);
-                        bail!("Complete the authorization in your browser, then retry.");
-                    }
-                    "3" => {
-                        bail!("Funding cancelled.");
-                    }
-                    _ => {
-                        eprintln!("  Please enter 1, 2, or 3.");
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Resolve which pipeline to fund from. Shows a selection list if no default or if explicit_id is None.
-async fn select_funding_pipeline(
-    api: &FactoApi,
-    token: &str,
-    preferred_id: Option<&str>,
-) -> Result<String> {
-    if let Some(id) = preferred_id {
-        // Verify it exists.
-        let route: Result<Value> = api.get(&format!("/v1/routes/{id}"), Some(token)).await;
-        if let Ok(r) = route {
-            if r["status"].as_str() == Some("active") {
-                let name = r["name"].as_str().unwrap_or(id);
-                let chain = r["chain_id"].as_u64().unwrap_or(0);
-                let asset = r["asset_symbol"].as_str().unwrap_or("?");
-                eprintln!("  Using pipeline: {name} ({asset} on chain {chain})");
-                return Ok(id.to_string());
-            }
-        }
-        eprintln!("  Default pipeline {id} is not available. Listing alternatives…");
-    }
-
-    // Fetch all active pipelines.
-    let routes: Vec<Value> = api
-        .get("/v1/routes/me", Some(token))
-        .await
-        .context("Failed to fetch pipelines")?;
-
-    let active: Vec<&Value> = routes
-        .iter()
-        .filter(|r| r["status"].as_str() == Some("active"))
-        .collect();
-
-    if active.is_empty() {
-        let cli_meta = crate::pipeline_init::resolve_cli_meta(Some(api)).await;
-        bail!(
-            "No active pipelines found. Run `facto pipeline create` or create one at {}",
-            cli_meta.pipeline_create_url
-        );
-    }
-
-    eprintln!();
-    eprintln!("  Available pipelines:");
-    for (i, r) in active.iter().enumerate() {
-        let name = r["name"].as_str().unwrap_or("unnamed");
-        let chain = r["chain_id"].as_u64().unwrap_or(0);
-        let asset = r["asset_symbol"].as_str().unwrap_or("?");
-        let protocol = r["protocol_id"].as_str().unwrap_or("?");
-        eprintln!(
-            "    [{}] {} — {} {} (chain {})",
-            i + 1,
-            name,
-            protocol,
-            asset,
-            chain
-        );
-    }
-    eprintln!();
-
-    loop {
-        eprint!("  Select pipeline (1–{}): ", active.len());
-        std::io::stderr().flush().ok();
-        let mut line = String::new();
-        let bytes = std::io::stdin().read_line(&mut line).unwrap_or(0);
-        if bytes == 0 {
-            bail!("No pipeline selected (no input).");
-        }
-        if let Ok(n) = line.trim().parse::<usize>() {
-            if n >= 1 && n <= active.len() {
-                let id = active[n - 1]["id"].as_str().unwrap_or("").to_string();
-                return Ok(id);
-            }
-        }
-        eprintln!("  Please enter a number between 1 and {}.", active.len());
-    }
-}
-
-/// Attempt the actual fund operation.
-async fn try_fund(
-    api: &FactoApi,
-    token: &str,
-    pipeline_id: &str,
-    amount_human: f64,
-    protocol_label: &str,
-) -> Result<()> {
-    let route: Value = api
-        .get(&format!("/v1/routes/{pipeline_id}"), Some(token))
-        .await
-        .context("Failed to fetch pipeline details")?;
-
-    let asset_decimals = route["asset_decimals"].as_u64().unwrap_or(6) as u32;
-    let chain_id = route["chain_id"].as_u64().unwrap_or(0);
-
-    let factor = 10u64.pow(asset_decimals);
-    let amount_atomic = (amount_human * factor as f64).round() as u64;
-
-    let now = chrono::Utc::now();
-    let ts = now.format("%y%m%d%H%M%S");
-    let rnd = rand_u16();
-    let invoice_id = format!("CLI-FUND-{ts}-{rnd:04x}");
-
-    if uses_mpp_funding(protocol_label) {
-        eprintln!("  Funding ${amount_human:.4} USDC from pipeline {pipeline_id} for Monad MPP…");
-
-        let payload = serde_json::json!({
-            "executionPipelineId": pipeline_id,
-            "amount": amount_atomic.to_string(),
-            "chainId": chain_id,
-        });
-
-        let _: Value = api
-            .post_authenticated("/v1/mpp/fund", &payload, token)
-            .await
-            .context("Funding failed")?;
-
-        eprintln!("  Funding submitted. Waiting for payment wallet balance…");
-        wait_for_payment_balance(api, token, chain_id, amount_atomic, protocol_label).await?;
-        eprintln!("  ✓ Done.");
-        return Ok(());
-    }
-
-    let me: Value = api
-        .get("/v1/auth/me", Some(token))
-        .await
-        .context("Failed to fetch user info")?;
-
-    let payment_wallet = me["wallet_address"]
-        .as_str()
-        .filter(|a| !a.is_empty() && *a != "0x0000000000000000000000000000000000000000")
-        .or_else(|| me["server_wallet"].as_str())
-        .or_else(|| me["wallet_address"].as_str())
-        .or_else(|| me["address"].as_str())
-        .unwrap_or("")
-        .to_string();
-
-    if payment_wallet.is_empty() {
-        bail!("Could not determine payment wallet address.");
-    }
-
-    ensure_recipient_allowlisted(api, token, &payment_wallet).await?;
-
-    eprintln!("  Funding ${amount_human:.4} USDC from pipeline {pipeline_id} → {payment_wallet}…");
-
-    let payload = build_execute_charge_payload(
-        &route,
-        &payment_wallet,
-        &payment_wallet,
-        amount_atomic,
-        &invoice_id,
-    )?;
-
-    let _: Value = api
-        .post_authenticated("/v1/charges/execute-7702", &payload, token)
-        .await
-        .context("Funding failed")?;
-
-    eprintln!("  Funding submitted. Waiting for payment wallet balance…");
-    wait_for_payment_balance(api, token, chain_id, amount_atomic, protocol_label).await?;
-    eprintln!("  ✓ Done.");
-    Ok(())
-}
-
-async fn ensure_recipient_allowlisted(api: &FactoApi, token: &str, recipient: &str) -> Result<()> {
-    let allowlist: Vec<Value> = api
-        .get("/v1/recipients", Some(token))
-        .await
-        .context("Failed to fetch recipient allowlist")?;
-
-    let in_allowlist = allowlist.iter().any(|entry| {
-        entry["address"]
-            .as_str()
-            .map(|address| address.eq_ignore_ascii_case(recipient))
-            .unwrap_or(false)
-    });
-
-    if in_allowlist {
-        return Ok(());
-    }
-
-    let add_body = serde_json::json!({
-        "address": recipient,
-        "label": "Facto Payment Wallet",
-    });
-
-    let _: Value = api
-        .post_authenticated("/v1/recipients", &add_body, token)
-        .await
-        .context("Failed to add payment wallet to recipient allowlist")?;
-
-    Ok(())
-}
-
-fn build_execute_charge_payload(
-    route: &Value,
-    user_wallet: &str,
-    recipient_address: &str,
-    amount_atomic: u64,
-    invoice_id: &str,
-) -> Result<Value> {
-    let protocol_id = route["protocol_id"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Pipeline missing protocol_id"))?;
-    let yield_token = route["yield_token"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Pipeline missing yield_token"))?;
-    let eoa_address = route["eoa_address"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Pipeline missing eoa_address"))?;
-    let chain_id = route["chain_id"].as_u64();
-    let spend_mode = route["spend_mode"].as_str().unwrap_or("withdraw");
-
-    Ok(serde_json::json!({
-        "user_address": user_wallet,
-        "protocol_id": protocol_id,
-        "receipt_token": yield_token,
-        "underlying_amount": amount_atomic.to_string(),
-        "recipient_address": recipient_address,
-        "source_eoa_address": eoa_address,
-        "chain_id": chain_id,
-        "spend_mode": spend_mode,
-        "invoice_id": invoice_id,
-    }))
-}
-
-async fn wait_for_payment_balance(
-    api: &FactoApi,
-    token: &str,
-    chain_id: u64,
-    min_balance_atomic: u64,
-    protocol_label: &str,
-) -> Result<()> {
-    let balance_path = payment_balance_path(protocol_label, chain_id);
-    for attempt in 0..10 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        }
-        let balance: Value = api
-            .get(&balance_path, Some(token))
-            .await
-            .context("Failed to fetch payment wallet balance")?;
-        if parse_balance_atomic(&balance) >= min_balance_atomic {
-            return Ok(());
-        }
-    }
-
-    bail!("Funding submitted but payment wallet balance did not update in time.");
 }
 
 fn uses_mpp_funding(protocol_label: &str) -> bool {
@@ -729,9 +334,9 @@ fn uses_mpp_funding(protocol_label: &str) -> bool {
 
 fn payment_balance_path(protocol_label: &str, chain_id: u64) -> String {
     if uses_mpp_funding(protocol_label) {
-        format!("/v1/mpp/balance?chain_id={chain_id}")
+        format!("/api/mpp/balance?chain_id={chain_id}")
     } else {
-        format!("/v1/x402/balance?chain_id={chain_id}")
+        format!("/api/x402/balance?chain_id={chain_id}")
     }
 }
 
@@ -747,19 +352,19 @@ pub fn format_usdc_display(atomic: u64) -> String {
 // ── Internal utilities ────────────────────────────────────────────────────────
 
 /// Parses the numeric balance (atomic, 6-dec USDC) from a balance response.
-fn parse_balance_atomic(resp: &Value) -> u64 {
+fn parse_balance_atomic(resp: &Value) -> Result<u64> {
     // The balance API returns { "usdc_balance": "945000", ... }
     for key in &["usdc_balance", "balance", "usdc"] {
         if let Some(s) = resp[key].as_str() {
             if let Ok(n) = s.parse::<u64>() {
-                return n;
+                return Ok(n);
             }
         }
         if let Some(n) = resp[key].as_u64() {
-            return n;
+            return Ok(n);
         }
     }
-    0
+    bail!("Payment wallet balance is missing or invalid")
 }
 
 /// Parse chain_id from a service's network field.
@@ -786,45 +391,144 @@ fn parse_chain_id_from_service(service: &Value) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_execute_charge_payload, payment_balance_path, uses_mpp_funding};
-    use serde_json::json;
+    use super::{payment_balance_path, uses_mpp_funding};
 
     #[test]
-    fn builds_execute_charge_payload_for_payment_wallet_funding() {
-        let route = json!({
-            "protocol_id": "morpho",
-            "yield_token": "0xYield",
-            "eoa_address": "0x0000000000000000000000000000000000000e0a",
-            "chain_id": 143,
-            "spend_mode": "borrow",
-        });
+    fn unknown_balance_cannot_be_treated_as_zero_for_funding() {
+        assert!(super::parse_balance_atomic(&serde_json::json!({})).is_err());
+        assert!(super::parse_balance_atomic(&serde_json::json!({"usdc_balance":"bad"})).is_err());
+        assert_eq!(
+            super::parse_balance_atomic(&serde_json::json!({"usdc_balance":"0"})).unwrap(),
+            0
+        );
+    }
 
-        let payload = build_execute_charge_payload(
-            &route,
-            "0x0000000000000000000000000000000000000abc",
-            "0x0000000000000000000000000000000000000abc",
-            1000,
-            "CLI-FUND-test",
-        )
-        .unwrap();
-
-        assert_eq!(
-            payload["user_address"],
-            "0x0000000000000000000000000000000000000abc"
-        );
-        assert_eq!(
-            payload["recipient_address"],
-            "0x0000000000000000000000000000000000000abc"
-        );
-        assert_eq!(payload["protocol_id"], "morpho");
-        assert_eq!(payload["receipt_token"], "0xYield");
-        assert_eq!(
-            payload["source_eoa_address"],
-            "0x0000000000000000000000000000000000000e0a"
-        );
-        assert_eq!(payload["chain_id"], 143);
-        assert_eq!(payload["spend_mode"], "borrow");
-        assert_eq!(payload["underlying_amount"], "1000");
+    #[tokio::test]
+    async fn http_funding_confirms_before_payment_and_pending_never_pays() {
+        use crate::{api::FactoApi, pay::AutoFundRoute};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for success in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorded = seen.clone();
+            let server = tokio::spawn(async move {
+                let mut reads = 0;
+                let mut funding_reads = 0;
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut raw = Vec::new();
+                    loop {
+                        let mut bytes = [0; 4096];
+                        let n = socket.read(&mut bytes).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&bytes[..n]);
+                        if let Some(end) = raw.windows(4).position(|s| s == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..end]);
+                            let content_len = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&raw);
+                    let path = request
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_owned();
+                    recorded.lock().unwrap().push(path.clone());
+                    let body = if path.starts_with("/api/x402/balance") {
+                        reads += 1;
+                        serde_json::json!({"usdc_balance":if reads==1 {"1"} else {"2000000"}})
+                    } else if path == "/api/pay/prefund" {
+                        funding_reads += 1;
+                        if !success && funding_reads > 1 {
+                            break;
+                        }
+                        let data: serde_json::Value =
+                            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1)
+                                .unwrap();
+                        assert_eq!(data["routeId"], "owned-route");
+                        assert_eq!(data["minimumAmountRaw"], "999999");
+                        assert_eq!(data["exactAmount"], false);
+                        if success {
+                            serde_json::json!({"status":"confirmed","permitId":"permit","txHash":format!("0x{}","ab".repeat(32)),"amountRaw":"1500000"})
+                        } else {
+                            serde_json::json!({"status":"pending","permitId":"permit","txHash":null,"amountRaw":"1500000"})
+                        }
+                    } else {
+                        serde_json::json!({"status":"paid"})
+                    };
+                    let body = body.to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+                }
+            });
+            let api = FactoApi::for_local_test(format!("http://{address}"));
+            let permits = [AutoFundRoute {
+                route_id: "owned-route".into(),
+                chain_id: 8453,
+                max_amount_raw: "1500000".into(),
+            }];
+            let result = super::confirm_before_pay(super::PaymentConfirmation {
+                api: &api,
+                token: "fixture",
+                url: "https://merchant.invalid",
+                max_amount: 1_000_000,
+                default_pipeline_id: Some("owned-route"),
+                terse: true,
+                chain_id: 8453,
+                protocol_label: "x402",
+                payment_key: "stable-payment-key",
+                auto_fund_routes: &permits,
+                auto_fund: true,
+                prompt_payment: false,
+            })
+            .await;
+            if result.is_ok_and(|v| v) {
+                let _: serde_json::Value = api
+                    .post_authenticated("/api/x402/pay", &serde_json::json!({}), "fixture")
+                    .await
+                    .unwrap();
+            }
+            let paths = seen.lock().unwrap().clone();
+            if success {
+                assert_eq!(
+                    paths,
+                    [
+                        "/api/x402/balance?chain_id=8453",
+                        "/api/pay/prefund",
+                        "/api/x402/balance?chain_id=8453",
+                        "/api/x402/pay"
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    paths,
+                    [
+                        "/api/x402/balance?chain_id=8453",
+                        "/api/pay/prefund",
+                        "/api/pay/prefund"
+                    ]
+                );
+            }
+            server.abort();
+        }
     }
 
     #[test]
@@ -832,21 +536,16 @@ mod tests {
         assert!(uses_mpp_funding("mpp"));
         assert_eq!(
             payment_balance_path("mpp", 143),
-            "/v1/mpp/balance?chain_id=143"
+            "/api/mpp/balance?chain_id=143"
         );
         assert_eq!(
             payment_balance_path("x402", 8453),
-            "/v1/x402/balance?chain_id=8453"
+            "/api/x402/balance?chain_id=8453"
         );
     }
 }
 
 /// Converts atomic USDC (6 dec) to a human-readable f64.
-fn atomic_to_human(atomic: u64) -> f64 {
-    atomic as f64 / 1_000_000.0
-}
-
-/// Returns a display name for a service entry.
 fn service_display_name(item: &Value) -> String {
     item["name"]
         .as_str()
@@ -866,13 +565,4 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let truncated: String = chars[..max_chars.saturating_sub(1)].iter().collect();
         format!("{truncated}…")
     }
-}
-
-/// Simple pseudo-random u16 derived from nanosecond time (no external dependency).
-fn rand_u16() -> u16 {
-    use std::time::SystemTime;
-    let d = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    (d.subsec_nanos() % 65536) as u16
 }
