@@ -69,9 +69,53 @@ pub struct PayResolveResponse {
     #[serde(default)]
     pub can_auto_fund: Option<bool>,
     #[serde(default)]
+    pub auto_fund_routes: Vec<AutoFundRoute>,
+    #[serde(default)]
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoFundRoute {
+    pub route_id: String,
+    pub chain_id: u64,
+    pub max_amount_raw: String,
+}
+
+pub fn funding_covers(routes: &[AutoFundRoute], route: &str, chain: u64, deficit: u64) -> bool {
+    routes.iter().any(|item| {
+        item.route_id == route
+            && item.chain_id == chain
+            && item
+                .max_amount_raw
+                .parse::<u128>()
+                .is_ok_and(|amount| amount >= u128::from(deficit))
+    })
+}
+
+#[cfg(test)]
+mod auto_funding_tests {
+    use super::*;
+    #[test]
+    fn amount_chain_and_route_all_must_match_actual_deficit() {
+        let entries = vec![
+            AutoFundRoute {
+                route_id: "a".into(),
+                chain_id: 143,
+                max_amount_raw: "900000".into(),
+            },
+            AutoFundRoute {
+                route_id: "b".into(),
+                chain_id: 8453,
+                max_amount_raw: "2000000".into(),
+            },
+        ];
+        assert!(funding_covers(&entries, "a", 143, 900000));
+        assert!(!funding_covers(&entries, "a", 8453, 1));
+        assert!(!funding_covers(&entries, "a", 143, 900001));
+        assert!(!funding_covers(&entries, "b", 143, 1));
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionDecision {
     pub execution_pipeline_id: String,
@@ -83,7 +127,7 @@ pub async fn resolve_payment(
     token: &str,
     request: &PayResolveRequest,
 ) -> Result<PayResolveResponse> {
-    api.post_authenticated("/v1/pay/resolve", request, token)
+    api.post_authenticated("/api/pay/resolve", request, token)
         .await
 }
 
@@ -138,8 +182,8 @@ pub fn temporary_pipeline_notice(
 
 pub fn payment_endpoint(protocol: &str) -> Option<&'static str> {
     match protocol {
-        "x402" => Some("/v1/x402/pay"),
-        "mpp" => Some("/v1/mpp/pay"),
+        "x402" => Some("/api/x402/pay"),
+        "mpp" => Some("/api/mpp/pay"),
         _ => None,
     }
 }
@@ -173,8 +217,8 @@ mod tests {
 
     #[test]
     fn maps_payment_endpoints_by_protocol() {
-        assert_eq!(payment_endpoint("x402"), Some("/v1/x402/pay"));
-        assert_eq!(payment_endpoint("mpp"), Some("/v1/mpp/pay"));
+        assert_eq!(payment_endpoint("x402"), Some("/api/x402/pay"));
+        assert_eq!(payment_endpoint("mpp"), Some("/api/mpp/pay"));
         assert_eq!(payment_endpoint("none"), None);
     }
 

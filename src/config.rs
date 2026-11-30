@@ -16,29 +16,31 @@ pub struct Credentials {
     /// HMAC signing key (required with api_key).
     #[serde(default)]
     pub signing_key: Option<String>,
-    /// Authentication mode: "privy" | "api_key" | "dev"
+    /// Authentication mode: "facto-cli", a legacy session, "api_key", or "dev".
     #[serde(default)]
     pub auth_mode: Option<String>,
+    /// API authority used by this first-party grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_authority: Option<String>,
     /// Deposit addresses per chain (e.g., {"arbitrum": "0xfc8a..."}).
     /// Set via `facto config --deposit-address arbitrum 0x...`
     #[serde(default)]
     pub deposit_addresses: Option<std::collections::HashMap<String, String>>,
 }
 
-impl Credentials {
-    /// Get the deposit address for a given chain, or fall back to a default.
-    pub fn deposit_address_for(&self, chain_name: &str) -> Option<&str> {
-        self.deposit_addresses
-            .as_ref()
-            .and_then(|m| m.get(chain_name))
-            .map(|s| s.as_str())
-    }
-}
-
 /// Returns `~/.facto/`, creating it if it does not exist.
 pub fn facto_dir() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Could not determine home directory")?;
-    let dir = home.join(".facto");
+    let dir = if let Some(path) = std::env::var_os("FACTO_CLI_DIR") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            anyhow::bail!("FACTO_CLI_DIR must be an absolute path");
+        }
+        path
+    } else {
+        dirs::home_dir()
+            .context("Could not determine home directory")?
+            .join(".facto")
+    };
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
     Ok(dir)
@@ -52,7 +54,7 @@ pub fn credentials_path() -> Result<PathBuf> {
 /// Reads and parses the credentials file.
 ///
 /// Returns an error with a helpful message if the file is missing.
-pub fn load_credentials() -> Result<Credentials> {
+pub fn read_credentials_file() -> Result<Credentials> {
     let path = credentials_path()?;
     let data = std::fs::read_to_string(&path)
         .with_context(|| "Not logged in. Run `facto login` first.".to_string())?;
@@ -61,12 +63,46 @@ pub fn load_credentials() -> Result<Credentials> {
     Ok(creds)
 }
 
+pub fn load_credentials() -> Result<Credentials> {
+    let creds = read_credentials_file()?;
+    if matches!(creds.auth_mode.as_deref(), Some("privy" | "turnkey"))
+        || (creds.auth_mode.is_none() && !creds.token.starts_with("dev:"))
+    {
+        anyhow::bail!("This sign-in has been retired. Run `facto login` to authorize this terminal through the Facto Dashboard.");
+    }
+    if creds.auth_mode.as_deref() == Some("facto-cli")
+        && creds.api_authority.as_deref() != Some(api_url().as_str())
+    {
+        anyhow::bail!("These credentials belong to a different API environment. Select their original environment or sign in again.");
+    }
+    Ok(creds)
+}
+
 /// Writes credentials to `~/.facto/credentials.json` as pretty-printed JSON.
 pub fn save_credentials(creds: &Credentials) -> Result<()> {
     let path = credentials_path()?;
     let json = serde_json::to_string_pretty(creds).context("Failed to serialize credentials")?;
-    std::fs::write(&path, json)
-        .with_context(|| format!("Failed to write credentials to {}", path.display()))?;
+    use std::io::Write;
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("Credential storage unavailable"))?;
+    let temporary = path.with_file_name(format!(".credentials-{}", hex::encode(nonce)));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let write = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write.and_then(|()| std::fs::rename(&temporary, &path)) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).context("Could not store CLI credentials");
+    }
     Ok(())
 }
 
@@ -102,6 +138,9 @@ pub struct AppConfig {
     /// Cached frontend URL served by the backend for browser handoff.
     #[serde(default)]
     pub frontend_url: Option<String>,
+    /// Environment that supplied the cached Dashboard URL.
+    #[serde(default)]
+    pub frontend_url_api_authority: Option<String>,
     /// When the frontend URL cache was last refreshed.
     #[serde(default)]
     pub frontend_url_cached_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -120,6 +159,7 @@ impl Default for AppConfig {
             default_pipeline_cached_at: None,
             last_update_check: None,
             frontend_url: None,
+            frontend_url_api_authority: None,
             frontend_url_cached_at: None,
         }
     }
@@ -128,9 +168,10 @@ impl Default for AppConfig {
 /// Built-in API URLs per environment.
 fn builtin_api_url(env: &str) -> &'static str {
     match env {
-        "dev" => "https://monad-api.facto.to",
+        "test" => "https://test-api.facto.to",
+        "dev" => "https://dev-api.facto.to",
         "prod" => "https://api.facto.xyz",
-        _ => "https://monad-api.facto.to",
+        _ => "https://dev-api.facto.to",
     }
 }
 
